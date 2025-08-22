@@ -1,0 +1,7 @@
+store_id,timestamp_utc,status
+1,2025-08-18 14:00:00,active
+1,2025-08-18 14:15:00,inactive
+2,2025-08-18 17:00:00,active
+2,2025-08-18 17:30:00,inactive
+3,2025-08-18 16:00:00,active
+3,2025-08-18 16:10:00,inactive
