@@ -55,13 +55,18 @@ def load_csvs_to_db():
     print("Checking if DB needs loading...", flush=True)
     session = SessionLocal()
     try:
-        if session.query(StoreStatus).first():
-            print("DB already loaded.", flush=True)
+        if not os.path.exists("store-monitoring-data.zip"):
+            print("Zip file not found!", flush=True)
             session.close()
             return
 
-        if not os.path.exists("store-monitoring-data.zip"):
-            print("Zip file not found!", flush=True)
+        # Detect current table states
+        has_status = session.query(StoreStatus.id).first() is not None
+        has_hours = session.query(BusinessHours.id).first() is not None
+        has_tz = session.query(StoreTimezone.id).first() is not None
+
+        if has_status and has_hours and has_tz:
+            print("DB already loaded.", flush=True)
             session.close()
             return
 
@@ -69,69 +74,86 @@ def load_csvs_to_db():
         with zipfile.ZipFile("store-monitoring-data.zip", "r") as z:
 
             # Store status
-            print("Loading store_status.csv (first 10000 rows only)...", flush=True)
-            sfn = next((name for name in z.namelist() if name.lower().endswith("store_status.csv")), None)
-            if not sfn:
-                print("store_status.csv missing from archive.", flush=True)
-            else:
-                with z.open(sfn) as f:
-                    df = pd.read_csv(f, nrows=10000)
-                    store_status_objs = [
-                        StoreStatus(
-                            store_id=str(row["store_id"]),
-                            timestamp_utc=pd.to_datetime(row["timestamp_utc"]),
-                            status=row["status"]
-                        )
-                        for _, row in df.iterrows()
-                    ]
-                    session.bulk_save_objects(store_status_objs)
-                    print(f"Inserted {len(store_status_objs)} store_status rows.", flush=True)
+            if not has_status:
+                print("Loading store_status.csv (first 10000 rows only)...", flush=True)
+                sfn = next((name for name in z.namelist() if name.lower().endswith("store_status.csv")), None)
+                if not sfn:
+                    print("store_status.csv missing from archive.", flush=True)
+                else:
+                    with z.open(sfn) as f:
+                        df = pd.read_csv(f, nrows=10000)
+                        store_status_objs = []
+                        for _, row in df.iterrows():
+                            try:
+                                ts_utc = pd.to_datetime(str(row["timestamp_utc"]), utc=True)
+                                ts_utc_naive = ts_utc.tz_convert("UTC").tz_localize(None).to_pydatetime()
+                                store_status_objs.append(
+                                    StoreStatus(
+                                        store_id=str(row["store_id"]),
+                                        timestamp_utc=ts_utc_naive,
+                                        status=row["status"],
+                                    )
+                                )
+                            except Exception as ts_err:
+                                print(f"Parse error in store_status.csv row: {row} -- {ts_err}", flush=True)
+                        if store_status_objs:
+                            session.bulk_save_objects(store_status_objs)
+                            print(f"Inserted {len(store_status_objs)} store_status rows.", flush=True)
 
             # Menu/Business hours
-            print("Loading menu_hours.csv (first 10000 rows only)...", flush=True)
-            mfn = next((name for name in z.namelist() if name.lower().endswith("menu_hours.csv")), None)
-            if not mfn:
-                print("menu_hours.csv missing from archive.", flush=True)
-            else:
-                with z.open(mfn) as f:
-                    df = pd.read_csv(f, nrows=10000)
-                    business_hours_objs = []
-                    for _, row in df.iterrows():
-                        try:
-                            start_time = datetime.strptime(str(row["start_time_local"]), "%H:%M:%S").time()
-                            end_time = datetime.strptime(str(row["end_time_local"]), "%H:%M:%S").time()
-                        except Exception as t_err:
-                            print(f"Parse error in menu_hours.csv row: {row} -- {t_err}", flush=True)
-                            continue
-                        business_hours_objs.append(BusinessHours(
-                            store_id=str(row["store_id"]),
-                            day_of_week=int(row["dayOfWeek"]),
-                            start_time_local=start_time,
-                            end_time_local=end_time
-                        ))
-                    session.bulk_save_objects(business_hours_objs)
-                    print(f"Inserted {len(business_hours_objs)} business_hours rows.", flush=True)
+            if not has_hours:
+                print("Loading menu_hours.csv (first 10000 rows only)...", flush=True)
+                mfn = next((name for name in z.namelist() if name.lower().endswith("menu_hours.csv")), None)
+                if not mfn:
+                    print("menu_hours.csv missing from archive.", flush=True)
+                else:
+                    with z.open(mfn) as f:
+                        df = pd.read_csv(f, nrows=10000)
+                        business_hours_objs = []
+                        for _, row in df.iterrows():
+                            try:
+                                start_time = datetime.strptime(str(row["start_time_local"]), "%H:%M:%S").time()
+                                end_time = datetime.strptime(str(row["end_time_local"]), "%H:%M:%S").time()
+                                business_hours_objs.append(
+                                    BusinessHours(
+                                        store_id=str(row["store_id"]),
+                                        day_of_week=int(row["dayOfWeek"]),
+                                        start_time_local=start_time,
+                                        end_time_local=end_time,
+                                    )
+                                )
+                            except Exception as t_err:
+                                print(f"Parse error in menu_hours.csv row: {row} -- {t_err}", flush=True)
+                        if business_hours_objs:
+                            session.bulk_save_objects(business_hours_objs)
+                            print(f"Inserted {len(business_hours_objs)} business_hours rows.", flush=True)
 
             # Timezones (robust)
-            print("Looking for timezones.csv in zip...", flush=True)
-            tfn = next((name for name in z.namelist() if name.lower().endswith("timezones.csv")), None)
-            if tfn:
-                try:
-                    with z.open(tfn) as f:
-                        df = pd.read_csv(f, nrows=10000)
-                        store_timezone_objs = [
-                            StoreTimezone(
-                                store_id=str(row["store_id"]),
-                                timezone_str=row["timezone"]
-                            )
-                            for _, row in df.iterrows()
-                        ]
-                        session.bulk_save_objects(store_timezone_objs)
-                        print(f"Inserted {len(store_timezone_objs)} store_timezone rows.", flush=True)
-                except Exception as tzerr:
-                    print(f"Error loading timezones.csv: {tzerr}", flush=True)
-            else:
-                print("timezones.csv not found in archive. Skipping timezone loading.", flush=True)
+            if not has_tz:
+                print("Looking for timezones.csv in zip...", flush=True)
+                tfn = next((name for name in z.namelist() if name.lower().endswith("timezones.csv")), None)
+                if tfn:
+                    try:
+                        with z.open(tfn) as f:
+                            df = pd.read_csv(f, nrows=10000)
+                            store_timezone_objs = []
+                            for _, row in df.iterrows():
+                                try:
+                                    store_timezone_objs.append(
+                                        StoreTimezone(
+                                            store_id=str(row["store_id"]),
+                                            timezone_str=str(row["timezone_str"]),
+                                        )
+                                    )
+                                except Exception as tz_row_err:
+                                    print(f"Row error in timezones.csv: {row} -- {tz_row_err}", flush=True)
+                            if store_timezone_objs:
+                                session.bulk_save_objects(store_timezone_objs)
+                                print(f"Inserted {len(store_timezone_objs)} store_timezone rows.", flush=True)
+                    except Exception as tzerr:
+                        print(f"Error loading timezones.csv: {tzerr}", flush=True)
+                else:
+                    print("timezones.csv not found in archive. Skipping timezone loading.", flush=True)
 
             print("Committing to DB...", flush=True)
             session.commit()
@@ -161,8 +183,8 @@ def get_store_ids() -> List[str]:
 def get_timezone(store_id: str) -> str:
     session = SessionLocal()
     try:
-        tz = session.query(StoreTimezone.timezone_str).filter_by(store_id=store_id).first()
-        return tz if tz else "America/Chicago"
+        tz = session.query(StoreTimezone.timezone_str).filter_by(store_id=store_id).scalar()
+        return tz or "America/Chicago"
     finally:
         session.close()
 
@@ -192,11 +214,11 @@ def get_status_observations(store_id: str, start_utc: datetime, end_utc: datetim
 def get_last_status_before(store_id: str, ts: datetime) -> str:
     session = SessionLocal()
     try:
-        row = session.query(StoreStatus.status).filter(
+        status_value = session.query(StoreStatus.status).filter(
             StoreStatus.store_id==store_id,
             StoreStatus.timestamp_utc < ts
-        ).order_by(StoreStatus.timestamp_utc.desc()).first()
-        return row if row else "inactive"
+        ).order_by(StoreStatus.timestamp_utc.desc()).scalar()
+        return status_value or "inactive"
     finally:
         session.close()
 
@@ -221,27 +243,20 @@ def interpolate_uptime(store_id: str, business_hours: Dict[int, Tuple[time, time
             if interval_start >= interval_end:
                 current += timedelta(days=1)
                 continue
+            # Build event timeline with status at start, observation changes, and end
             obs = get_status_observations(store_id, interval_start, interval_end)
-            # Fix: Carry forward last known status before interval_start
-            statuses = []
-            times = [interval_start]
-            if obs:
-                times += [t for t, _ in obs]
-            times += [interval_end]
-            if obs:
-                if times[1] == interval_start:
-                    statuses.append(obs[1])
-                else:
-                    prev_status = get_last_status_before(store_id, interval_start)
-                    statuses.append(prev_status)
-                for i in range(1, len(times)-1):
-                    statuses.append(obs[i-1][1])
-            else:
-                prev_status = get_last_status_before(store_id, interval_start)
-                statuses.append(prev_status)
-            for i in range(len(times)-1):
-                delta = (times[i+1] - times[i]).total_seconds() / 60.0
-                if statuses[i] == "active":
+            start_status = get_last_status_before(store_id, interval_start)
+            events: List[Tuple[datetime, str]] = [(interval_start, start_status)]
+            events.extend(obs)
+            if not events or events[-1][0] != interval_end:
+                # Carry forward last known status to interval end
+                last_status = events[-1][1] if events else start_status
+                events.append((interval_end, last_status))
+            for i in range(len(events) - 1):
+                start_t, status = events[i]
+                end_t = events[i + 1][0]
+                delta = (end_t - start_t).total_seconds() / 60.0
+                if status == "active":
                     total_uptime += delta
                 else:
                     total_downtime += delta
